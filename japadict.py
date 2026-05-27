@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 import argparse
+import html
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -24,6 +27,20 @@ DEFAULT_DB = os.path.join(
 IME_JP = os.getenv("JAPADICT_IME_JP", "mozc")
 IME_US = os.getenv("JAPADICT_IME_US", "keyboard-us")
 IME_ENABLED = os.getenv("JAPADICT_IME", "1") != "0"
+ANKI_CONNECT_URL = os.getenv(
+    "JAPADICT_ANKI_URL",
+    os.getenv("ANKI_CONNECT_URL", "http://127.0.0.1:8765"),
+)
+ANKI_BIN = os.getenv("JAPADICT_ANKI_BIN", shutil.which("anki") or "/usr/bin/anki")
+ANKI_DECK = os.getenv("JAPADICT_ANKI_DECK", "japanese")
+ANKI_MODEL = os.getenv("JAPADICT_ANKI_MODEL", "Basic")
+ANKI_SYNC_AFTER_ADD = os.getenv("JAPADICT_ANKI_SYNC_AFTER_ADD", "1") != "0"
+ANKI_START_TIMEOUT_SECS = float(os.getenv("JAPADICT_ANKI_START_TIMEOUT", "20"))
+ANKI_TAGS = tuple(
+    tag.strip()
+    for tag in os.getenv("JAPADICT_ANKI_TAGS", "japadict,japanese,vocab").split(",")
+    if tag.strip()
+)
 
 
 try:
@@ -76,6 +93,184 @@ def fetch_translation(jp: str) -> str:
     except Exception:
         _translation_cache[jp] = ""
         return ""
+
+
+class AnkiConnectError(RuntimeError):
+    pass
+
+
+def is_anki_running() -> bool:
+    for name in ("anki", "anki-bin"):
+        result = subprocess.run(
+            ["pgrep", "-x", name],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def anki_request(action: str, **params):
+    payload = json.dumps(
+        {"action": action, "version": 5, "params": params},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        ANKI_CONNECT_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise AnkiConnectError(
+            f"Could not reach AnkiConnect at {ANKI_CONNECT_URL}: {exc}"
+        ) from exc
+    if body.get("error") is not None:
+        raise AnkiConnectError(str(body["error"]))
+    return body.get("result")
+
+
+def ensure_anki_ready():
+    try:
+        anki_request("version")
+        return False, None
+    except AnkiConnectError:
+        pass
+
+    was_running = is_anki_running()
+    if not was_running:
+        if not ANKI_BIN:
+            return False, "Could not find the Anki binary."
+        try:
+            subprocess.Popen(
+                [ANKI_BIN],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            return False, f"Could not start Anki: {exc}"
+
+    deadline = time.monotonic() + ANKI_START_TIMEOUT_SECS
+    while time.monotonic() < deadline:
+        try:
+            anki_request("version")
+            return not was_running, None
+        except AnkiConnectError:
+            time.sleep(0.5)
+
+    return (
+        not was_running,
+        f"AnkiConnect did not become available within {ANKI_START_TIMEOUT_SECS:g}s.",
+    )
+
+
+def close_anki_if_started(started_by_us: bool) -> None:
+    if not started_by_us:
+        return
+    for name in ("anki", "anki-bin"):
+        subprocess.run(
+            ["pkill", "-x", name],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def format_anki_front(jp: str, kana: str) -> str:
+    parts = [f"<div class='japadict-front'>{html.escape(jp)}</div>"]
+    if kana and kana != jp:
+        parts.append(f"<div class='japadict-front-reading'>{html.escape(kana)}</div>")
+    return "".join(parts)
+
+
+def extract_anki_japadict_front(front_html: str) -> str:
+    match = re.search(r"<div[^>]*class=['\"][^'\"]*japadict-front[^'\"]*['\"][^>]*>(.*?)</div>", front_html or "", re.I | re.S)
+    if match:
+        return html.unescape(re.sub(r"<[^>]+>", " ", match.group(1))).strip()
+    return html.unescape(re.sub(r"<[^>]+>", " ", front_html or "")).strip()
+
+
+def format_anki_back(en: str, kana: str) -> str:
+    parts = []
+    if kana:
+        parts.append(f"<div class='japadict-reading'>{html.escape(kana)}</div>")
+    meaning = html.escape(en).replace("\n", "<br>")
+    parts.append(f"<div class='japadict-meaning'>{meaning}</div>")
+    return "".join(parts)
+
+
+def build_anki_note(jp: str, en: str, kana: str):
+    return {
+        "deckName": ANKI_DECK,
+        "modelName": ANKI_MODEL,
+        "fields": {
+            "Front": format_anki_front(jp, kana),
+            "Back": format_anki_back(en, kana),
+        },
+        "tags": list(ANKI_TAGS),
+        "options": {"allowDuplicate": False},
+    }
+
+
+def sync_entries_to_anki(entries):
+    notes = [build_anki_note(jp, en, kana) for jp, en, kana in entries]
+    entries_by_jp = {jp: (jp, en, kana) for jp, en, kana in entries}
+    started_anki = False
+    try:
+        if not notes:
+            return True, "Dictionary is empty. Nothing to sync."
+        started_anki, error = ensure_anki_ready()
+        if error:
+            return False, error
+        anki_request("createDeck", deck=ANKI_DECK)
+        existing_note_ids = anki_request("findNotes", query=f'deck:"{ANKI_DECK}" tag:japadict')
+        existing_jp = set()
+        updated = 0
+        if existing_note_ids:
+            for info in anki_request("notesInfo", notes=existing_note_ids):
+                fields = info.get("fields", {})
+                front = fields.get("Front", {}).get("value", "")
+                jp = extract_anki_japadict_front(front)
+                if not jp or jp not in entries_by_jp:
+                    continue
+                existing_jp.add(jp)
+                _, en, kana = entries_by_jp[jp]
+                next_fields = {
+                    "Front": format_anki_front(jp, kana),
+                    "Back": format_anki_back(en, kana),
+                }
+                if any(fields.get(name, {}).get("value", "") != value for name, value in next_fields.items()):
+                    anki_request(
+                        "updateNoteFields",
+                        note={"id": info["noteId"], "fields": next_fields},
+                    )
+                    updated += 1
+        notes = [build_anki_note(jp, en, kana) for jp, en, kana in entries if jp not in existing_jp]
+        can_add = anki_request("canAddNotes", notes=notes)
+        if not isinstance(can_add, list) or len(can_add) != len(notes):
+            return False, "AnkiConnect returned an unexpected duplicate-check response."
+        notes_to_add = [note for note, allowed in zip(notes, can_add) if allowed]
+        skipped = len(notes) - len(notes_to_add)
+        if notes_to_add:
+            anki_request("addNotes", notes=notes_to_add)
+        if ANKI_SYNC_AFTER_ADD:
+            anki_request("sync")
+        sync_suffix = " and synced" if ANKI_SYNC_AFTER_ADD else ""
+        if notes_to_add:
+            return (
+                True,
+                f"Anki sync complete: added {len(notes_to_add)}, updated {updated}, skipped {skipped}{sync_suffix}.",
+            )
+        return True, f"Anki sync complete: added 0, updated {updated}, skipped {skipped}{sync_suffix}."
+    except AnkiConnectError as exc:
+        return False, str(exc)
+    finally:
+        close_anki_if_started(started_anki)
 
 
 def switch_ime(name: str) -> None:
@@ -189,6 +384,42 @@ def insert_entry(conn: sqlite3.Connection, lock: threading.Lock, jp: str, en: st
         conn.commit()
 
 
+def insert_or_load_entry(
+    conn: sqlite3.Connection,
+    lock: threading.Lock,
+    jp: str,
+    en: str,
+    kana: str,
+):
+    try:
+        insert_entry(conn, lock, jp, en, kana)
+        return (jp, en, kana), True
+    except sqlite3.IntegrityError:
+        existing = get_entry(conn, lock, jp)
+        if existing is None:
+            raise
+        return existing, False
+
+
+def get_all_entries(conn: sqlite3.Connection, lock: threading.Lock):
+    with lock:
+        rows = conn.execute(
+            "SELECT jp, en, kana FROM entries ORDER BY jp"
+        ).fetchall()
+    entries = []
+    updates = []
+    for jp, en, kana in rows:
+        normalized_kana = normalize_kana(jp, kana)
+        entries.append((jp, en, normalized_kana))
+        if normalized_kana and normalized_kana != kana:
+            updates.append((normalized_kana, jp))
+    if updates:
+        with lock:
+            conn.executemany("UPDATE entries SET kana = ? WHERE jp = ?", updates)
+            conn.commit()
+    return entries
+
+
 def format_entry(jp: str, en: str, kana: str) -> str:
     if kana and kana != jp:
         jp_display = f"{jp}^{kana}"
@@ -277,7 +508,10 @@ def run_repl(db_path: str) -> int:
         return [
             ("class:title", " japadict "),
             ("class:accent", f" [{mode_label}] "),
-            ("class:muted", "  Ctrl+C: quit  Ctrl+D: clear  Enter: save/next"),
+            (
+                "class:muted",
+                "  Ctrl+C: quit  Ctrl+D: clear  Enter: save/next  F2: sync dict to anki",
+            ),
         ]
 
     def get_prompt():
@@ -342,28 +576,51 @@ def run_repl(db_path: str) -> int:
         input_buffer.cursor_position = len(input_buffer.text)
         set_mode("en")
 
-    def handle_en_enter(text: str):
+    def finalize_pending(text: str):
         if not state.pending_jp:
             set_mode("jp")
             input_buffer.text = ""
-            return
+            return None
         if not text:
             state.status = "Empty translation. Entry not saved."
             state.pending_jp = ""
             state.pending_kana = ""
             input_buffer.text = ""
             set_mode("jp")
-            return
-        try:
-            insert_entry(conn, lock, state.pending_jp, text, state.pending_kana)
-            state.last_entry = format_entry(state.pending_jp, text, state.pending_kana)
-            state.status = "Saved."
-        except sqlite3.IntegrityError:
-            state.status = "Entry already exists."
+            return None
+        entry, was_saved = insert_or_load_entry(
+            conn,
+            lock,
+            state.pending_jp,
+            text,
+            state.pending_kana,
+        )
+        state.last_entry = format_entry(*entry)
+        state.status = "Saved." if was_saved else "Already saved locally."
         state.pending_jp = ""
         state.pending_kana = ""
         input_buffer.text = ""
         set_mode("jp")
+        return entry
+
+    def handle_en_enter(text: str):
+        finalize_pending(text)
+
+    def sync_all_entries_to_anki():
+        entries = get_all_entries(conn, lock)
+        ok, status = sync_entries_to_anki(entries)
+        state.status = status
+        return ok
+
+    def handle_sync_action():
+        if state.mode == "en":
+            text = input_buffer.text.strip()
+            entry = finalize_pending(text)
+            if entry is None:
+                return
+        state.status = "Syncing dictionary to Anki..."
+        app.invalidate()
+        sync_all_entries_to_anki()
 
     def on_change(_):
         text = input_buffer.text.strip()
@@ -397,6 +654,12 @@ def run_repl(db_path: str) -> int:
             handle_jp_enter(text)
         else:
             handle_en_enter(text)
+        refresh_matches("")
+        event.app.invalidate()
+
+    @kb.add("f2")
+    def _(event):
+        handle_sync_action()
         refresh_matches("")
         event.app.invalidate()
 
