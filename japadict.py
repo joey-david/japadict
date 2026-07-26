@@ -654,8 +654,9 @@ def run_repl(db_path: str) -> int:
     @kb.add("c-c")
     @kb.add("c-q")
     def _(event):
-        # exit if we're in the base jp mode, otherwise clear pending entry and return to jp mode
-        if state.mode == "jp" and not state.pending_jp:
+        # exit if we're in the base jp mode and the text field is empty,
+        # otherwise clear pending entry and return to jp if not already in it
+        if state.mode == "jp" and not state.pending_jp and not input_buffer.text:
             event.app.exit()
         else:
             input_buffer.text = ""
