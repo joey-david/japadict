@@ -189,7 +189,11 @@ def format_anki_front(jp: str, kana: str) -> str:
 
 
 def extract_anki_japadict_front(front_html: str) -> str:
-    match = re.search(r"<div[^>]*class=['\"][^'\"]*japadict-front[^'\"]*['\"][^>]*>(.*?)</div>", front_html or "", re.I | re.S)
+    match = re.search(
+        r"<div[^>]*class=['\"][^'\"]*japadict-front[^'\"]*['\"][^>]*>(.*?)</div>",
+        front_html or "",
+        re.I | re.S,
+    )
     if match:
         return html.unescape(re.sub(r"<[^>]+>", " ", match.group(1))).strip()
     return html.unescape(re.sub(r"<[^>]+>", " ", front_html or "")).strip()
@@ -228,7 +232,9 @@ def sync_entries_to_anki(entries):
         if error:
             return False, error
         anki_request("createDeck", deck=ANKI_DECK)
-        existing_note_ids = anki_request("findNotes", query=f'deck:"{ANKI_DECK}" tag:japadict')
+        existing_note_ids = anki_request(
+            "findNotes", query=f'deck:"{ANKI_DECK}" tag:japadict'
+        )
         existing_jp = set()
         updated = 0
         if existing_note_ids:
@@ -244,13 +250,20 @@ def sync_entries_to_anki(entries):
                     "Front": format_anki_front(jp, kana),
                     "Back": format_anki_back(en, kana),
                 }
-                if any(fields.get(name, {}).get("value", "") != value for name, value in next_fields.items()):
+                if any(
+                    fields.get(name, {}).get("value", "") != value
+                    for name, value in next_fields.items()
+                ):
                     anki_request(
                         "updateNoteFields",
                         note={"id": info["noteId"], "fields": next_fields},
                     )
                     updated += 1
-        notes = [build_anki_note(jp, en, kana) for jp, en, kana in entries if jp not in existing_jp]
+        notes = [
+            build_anki_note(jp, en, kana)
+            for jp, en, kana in entries
+            if jp not in existing_jp
+        ]
         can_add = anki_request("canAddNotes", notes=notes)
         if not isinstance(can_add, list) or len(can_add) != len(notes):
             return False, "AnkiConnect returned an unexpected duplicate-check response."
@@ -266,7 +279,10 @@ def sync_entries_to_anki(entries):
                 True,
                 f"Anki sync complete: added {len(notes_to_add)}, updated {updated}, skipped {skipped}{sync_suffix}.",
             )
-        return True, f"Anki sync complete: added 0, updated {updated}, skipped {skipped}{sync_suffix}."
+        return (
+            True,
+            f"Anki sync complete: added 0, updated {updated}, skipped {skipped}{sync_suffix}.",
+        )
     except AnkiConnectError as exc:
         return False, str(exc)
     finally:
@@ -335,7 +351,9 @@ def get_entry(conn: sqlite3.Connection, lock: threading.Lock, jp: str):
     return (jp_text, en, kana)
 
 
-def find_entries_by_jp(conn: sqlite3.Connection, lock: threading.Lock, prefix: str, limit=12):
+def find_entries_by_jp(
+    conn: sqlite3.Connection, lock: threading.Lock, prefix: str, limit=12
+):
     like = prefix + "%"
     with lock:
         rows = conn.execute(
@@ -355,7 +373,9 @@ def find_entries_by_jp(conn: sqlite3.Connection, lock: threading.Lock, prefix: s
     return results
 
 
-def find_entries_by_en(conn: sqlite3.Connection, lock: threading.Lock, prefix: str, limit=12):
+def find_entries_by_en(
+    conn: sqlite3.Connection, lock: threading.Lock, prefix: str, limit=12
+):
     like = prefix + "%"
     with lock:
         rows = conn.execute(
@@ -375,7 +395,9 @@ def find_entries_by_en(conn: sqlite3.Connection, lock: threading.Lock, prefix: s
     return results
 
 
-def insert_entry(conn: sqlite3.Connection, lock: threading.Lock, jp: str, en: str, kana: str):
+def insert_entry(
+    conn: sqlite3.Connection, lock: threading.Lock, jp: str, en: str, kana: str
+):
     with lock:
         conn.execute(
             "INSERT INTO entries (jp, en, kana) VALUES (?, ?, ?)",
@@ -403,9 +425,7 @@ def insert_or_load_entry(
 
 def get_all_entries(conn: sqlite3.Connection, lock: threading.Lock):
     with lock:
-        rows = conn.execute(
-            "SELECT jp, en, kana FROM entries ORDER BY jp"
-        ).fetchall()
+        rows = conn.execute("SELECT jp, en, kana FROM entries ORDER BY jp").fetchall()
     entries = []
     updates = []
     for jp, en, kana in rows:
@@ -634,7 +654,18 @@ def run_repl(db_path: str) -> int:
     @kb.add("c-c")
     @kb.add("c-q")
     def _(event):
-        event.app.exit()
+        # exit if we're in the base jp mode, otherwise clear pending entry and return to jp mode
+        if state.mode == "jp" and not state.pending_jp:
+            event.app.exit()
+        else:
+            input_buffer.text = ""
+            state.pending_jp = ""
+            state.pending_kana = ""
+            state.reading = ""
+            state.matches = []
+            set_mode("jp")
+            state.status = "Cleared entry."
+            refresh_matches("")
 
     @kb.add("c-d")
     def _(event):
